@@ -1,0 +1,65 @@
+name: 'Merge and Tag'
+description: 'Merges a release or hotfix branch into its target branch (main or a support line), tags the version, and syncs the release bookkeeping back to the development branch.'
+
+inputs:
+  version:
+    description: 'The version being released (e.g. "2.1.0"). Bare semver: no "v" prefix, no prerelease.'
+    required: true
+  release-branch:
+    description: 'The full name of the branch being released (e.g. "release/2.1.0" or "hotfix/2.4.1"). Must be a safe git ref name: letters, digits, ".", "_", "-", "/"; no leading "-".'
+    required: true
+  target:
+    description: >
+      The branch to merge into: "main" or a support line like "support/2.4". When omitted it is
+      derived: "release/*" goes to "main"; "hotfix/x.y.z" goes to "main" when x.y is the current
+      line, else to "support/x.y". Target derivation is defined for release and hotfix branches
+      only — pass the target explicitly for anything else.
+    required: false
+    default: ''
+  changelog-dir:
+    description: >
+      Path to the changelog directory. Only checked for hotfix/* branches: the release refuses
+      to run when the hotfix branch carries no "<version>.md" entry there. A safe relative path:
+      letters, digits, ".", "_", "-", "/".
+    required: false
+    default: '_changelog'
+  maintained-versions:
+    description: >
+      Path to the maintained-versions file, read from the development branch to find the current
+      line during hotfix target derivation. Schema: a "lines" object mapping each line to one of
+      "current", "supported" or "frozen", e.g. {"lines": {"2.5": "current", "2.4": "supported"}}.
+      Exactly one line must be "current". When the file is absent, the current line is derived
+      from the version on main instead. A safe relative path: letters, digits, ".", "_", "-", "/".
+    required: false
+    default: '.github/pipeline/config/maintained-versions.json'
+  version-json:
+    description: >
+      Path to the project's version JSON file, read from main to derive the current line when the
+      maintained-versions file is absent (e.g. "config/hawki_version.json"). Only needed for
+      hotfix/* target derivation. A safe relative path: letters, digits, ".", "_", "-", "/".
+    required: false
+    default: ''
+  development-branch:
+    description: 'The name of the integration/development branch; it receives the bookkeeping sync and carries the maintained-versions file. Safe git ref name: letters, digits, ".", "_", "-", "/"; no leading "-".'
+    required: false
+    default: 'development'
+  bookkeeping-sync:
+    description: >
+      How to move the release's bookkeeping back to "development". One of:
+        "cherry-pick" — cherry-picks the prepare commit ("chore: Prepare release v<version>")
+                        onto the development branch. Default for release/* branches. This is the
+                        interim form until changelog fragments land: it conflicts on next.md by
+                        construction when development accumulated entries. Best effort — a
+                        conflict logs an error for the manual completion but does not fail the
+                        release.
+        "merge"       — merges the released branch into the development branch. The form once
+                        changelog fragments land.
+        "none"        — no sync. Default for hotfix/* branches: the fix was born on a newer
+                        line and its forward port is a separate step, not this action's job.
+      When omitted, the form is derived from the branch being released.
+    required: false
+    default: ''
+
+runs:
+  using: 'node24'
+  main: 'dist/index.js'

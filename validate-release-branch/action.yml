@@ -1,5 +1,5 @@
 name: 'Validate Release Branch'
-description: 'Validates that the workflow is running from a release branch and outputs the parsed version.'
+description: 'Validates that the workflow runs from a release or hotfix branch and outputs the parsed version. A support branch is recognized and rejected with guidance: old-line patches run through a hotfix/X.Y.Z branch.'
 
 outputs:
   version:

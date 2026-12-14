@@ -23,6 +23,13 @@ inputs:
     description: 'Path to the changelog directory. Only for the "changelog" strategy.'
     required: false
     default: '_changelog'
+  line:
+    description: >
+      Optional line filter ("major.minor", e.g. "2.4"). Only for the "changelog" strategy:
+      only files of that line are considered, so the highest-wins rule cannot resolve a newer
+      line''s version when several lines'' files coexist.
+    required: false
+    default: ''
 
 outputs:
   version:

@@ -30441,7 +30441,13 @@ function fromVersionJson(workspace) {
 
 function fromChangelog(workspace) {
     const changelogDir = core.getInput('changelog-dir') || '_changelog';
+    const line = core.getInput('line');
     const dirPath = path.join(workspace, changelogDir);
+
+    if (line && !/^\d+\.\d+$/.test(line)) {
+        core.setFailed(`Invalid "line" input "${line}". Expected a line like "2.4".`);
+        return null;
+    }
 
     if (!fs.existsSync(dirPath)) {
         core.setFailed(`Changelog directory not found at: ${changelogDir}`);
@@ -30458,7 +30464,7 @@ function fromChangelog(workspace) {
 
     const EXCLUDED = new Set(['next', 'next-upgrade', 'README', 'index']);
 
-    const versions = files
+    let versions = files
         .filter(f => f.endsWith('.md'))
         .map(f => f.slice(0, -3))                          // strip .md
         .filter(name => !EXCLUDED.has(name))
@@ -30466,6 +30472,17 @@ function fromChangelog(workspace) {
         .map(name => ({ name, clean: semver.clean(name) }))
         .filter(entry => entry.clean !== null)
         .sort((a, b) => semver.rcompare(a.clean, b.clean));
+
+    if (line) {
+        versions = versions.filter(entry => lineOf(entry.clean) === line);
+        if (versions.length === 0) {
+            core.setFailed(
+                `No changelog files for line ${line} found in "${changelogDir}". ` +
+                'Expected files named like "2.4.1.md".'
+            );
+            return null;
+        }
+    }
 
     if (versions.length === 0) {
         core.setFailed(
@@ -30476,9 +30493,14 @@ function fromChangelog(workspace) {
     }
 
     const latest = versions[0];
-    core.info(`Found ${versions.length} versioned changelog file(s). Latest: ${latest.name}.md`);
+    core.info(`Found ${versions.length} versioned changelog file(s)${line ? ` for line ${line}` : ''}. Latest: ${latest.name}.md`);
 
     return latest.clean;
+}
+
+function lineOf(version) {
+    const [major, minor] = version.split('.');
+    return `${major}.${minor}`;
 }
 
 run();
