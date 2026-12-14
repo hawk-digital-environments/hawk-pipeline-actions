@@ -1,0 +1,115 @@
+name: PR Gate
+
+# The workflow always runs; only jobs skip. Trigger-level `paths` filters would
+# leave required checks stuck at "Expected" — do not combine them with required
+# checks. A skipped job counts as success for branch protection.
+
+on:
+  pull_request:
+  # Optional: also gate direct pushes to the integration branch.
+  # push:
+  #   branches: [development]
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      php-unit: ${{ steps.filter.outputs.php-unit }}
+      lint-php-cs-fixer: ${{ steps.filter.outputs.lint-php-cs-fixer }}
+      lint-prettier: ${{ steps.filter.outputs.lint-prettier }}
+      frontend-placeholder: ${{ steps.filter.outputs.frontend-placeholder }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.3
+        id: filter
+        with:
+          # ── Per-project modification point ──
+          # Adjust the filters to the project's source layout. Keep one filter
+          # per gate job, and mirror every filter name in the job's `if`.
+          filters: |
+            php-unit:
+              - 'app/**'
+              - 'tests/**'
+              - 'database/**'
+              - 'composer.json'
+            lint-php-cs-fixer:
+              - 'app/**'
+              - '.php-cs-fixer.dist.php'
+            lint-prettier:
+              - 'resources/**'
+              - 'public/**'
+              - '.github/**'
+              - '_docker_production/**'
+              - '_documentation.build/**'
+              - '.prettierrc'
+            frontend-placeholder:
+              - 'resources/js/**'
+              - 'package.json'
+
+  php-unit:
+    name: PHP unit tests
+    needs: changes
+    if: needs.changes.outputs.php-unit == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/pipeline/actions/run-test-suite
+        with:
+          command: vendor/bin/phpunit
+
+  lint-php-cs-fixer:
+    name: Lint PHP-CS-Fixer
+    needs: changes
+    if: needs.changes.outputs.lint-php-cs-fixer == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Check mode is a dry run by construction. Lint jobs verify; CI never
+      # rewrites files.
+      - uses: ./.github/pipeline/actions/run-test-suite
+        with:
+          command: vendor/bin/php-cs-fixer check
+
+  lint-prettier:
+    name: Lint Prettier
+    needs: changes
+    if: needs.changes.outputs.lint-prettier == 'true'
+    runs-on: ubuntu-latest
+    # Node-based lint runs on the runner: the app_test image is PHP-only.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # ── Per-project modification point ──
+      # Match the globs of the project's prettier script in package.json.
+      - run: npx prettier --check "{resources,public,.github,_docker_production,_documentation.build}/**/*.{js,ts,svelte,css,yml,yaml,json}"
+
+  frontend-placeholder:
+    name: Frontend tests placeholder
+    needs: changes
+    if: needs.changes.outputs.frontend-placeholder == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      # The placeholder proves the path filter and reserves the check name
+      # for real frontend tests.
+      - run: echo "No frontend tests yet. This job reserves the check name."
+
+  gate:
+    name: PR Gate
+    needs: [php-unit, lint-php-cs-fixer, lint-prettier, frontend-placeholder]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      # Aggregation gate for branch protection: it requires exactly the
+      # "PR Gate / PR Gate" check name. A skipped job counts as success.
+      - run: |
+          results="${{ toJSON(needs.*.result) }}"
+          if echo "$results" | grep -qE '"(failure|cancelled)"'; then
+            echo "::error::A gate job failed."
+            exit 1
+          fi

@@ -1,0 +1,325 @@
+name: Rebuild · Check images
+
+# Weekly digest check over the maintained lines. Only entries whose base-image
+# digests moved are rebuilt; a rebuilt entry re-pushes the same tag and
+# refreshes its rolling line alias. The main entry owns :latest and is tagged
+# with the version it carries - never with a :main tag.
+
+on:
+  schedule:
+    # Weekly. An uncommon minute avoids the top-of-hour runner rush.
+    - cron: '23 3 * * 6'
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Why this run happens (e.g. "weekly freshness check", "nginx CVE-2026-1234")'
+        required: true
+        default: 'Weekly freshness check'
+        type: string
+      scope:
+        description: '"supported" checks the maintained lines; "all" checks every bare-semver tag (emergency base-image rebuilds)'
+        required: false
+        default: 'supported'
+        type: choice
+        options:
+          - supported
+          - all
+      force:
+        description: 'Skip the digest comparison and mark every checked entry as moved'
+        required: false
+        default: false
+        type: boolean
+      lines:
+        description: 'Optional comma-separated line filter, e.g. "2.5,2.4". The main entry is only included when the current line passes the filter, so a filtered run can never refresh :latest.'
+        required: false
+        type: string
+
+# Registry pushes are last-write-wins: queue concurrent runs instead of
+# cancelling them mid-push.
+concurrency:
+  group: check-and-rebuild-supported
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: Discover moved images
+    runs-on: ubuntu-latest
+    outputs:
+      build-matrix: ${{ steps.discover.outputs.build-matrix }}
+      build-needed: ${{ steps.discover.outputs.build-needed }}
+      skipped-tags: ${{ steps.discover.outputs.skipped-tags }}
+      tag-list-maintained: ${{ steps.discover.outputs.tag-list-maintained }}
+      tag-list-frozen: ${{ steps.discover.outputs.tag-list-frozen }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # GitHub disables scheduled workflows after 60 days of repository
+      # inactivity; the keepalive touches the workflow while this scheduled
+      # run executes.
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        uses: liskin/gh-workflow-keepalive@v1
+
+      # ── Optional guard: refuse `scope=all` while legacy tags lack the version file ──
+      # Deliberately left unimplemented so the template stays generic. The
+      # HAWKI-specific check to port: tags 2.0.0–2.2.0 carry no
+      # config/hawki_version.json until the tag migration re-points them, so
+      # scope=all cannot resolve their versions and must be refused until that
+      # migration lands. Uncomment and adjust before the first scope=all
+      # dispatch:
+      # - name: Refuse scope=all before the legacy tag migration
+      #   if: inputs.scope == 'all'
+      #   run: |
+      #     echo "::error::scope=all requires every tag to carry <version-json path>; the legacy tags 2.0.0-2.2.0 lack it until the tag migration lands."
+      #     exit 1
+
+      - id: discover
+        uses: hawk-digital-environments/hawk-pipeline-actions/discover-rebuilds@v2
+        with:
+          maintained-versions-path: .github/pipeline/config/maintained-versions.json
+          scope: ${{ inputs.scope || 'supported' }}
+          force: ${{ inputs.force || 'false' }}
+          lines: ${{ inputs.lines }}
+          image: <image>
+
+  build:
+    name: Build ${{ matrix.entry.ref }} (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.runner }}
+    needs: discover
+    if: needs.discover.outputs.build-needed == 'true'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      # Independent per-entry, per-arch pushes: one flaky leg must not leave
+      # the registry half-advanced. discover emits only the moved entries, so
+      # one moved base never triggers a rebuild of every entry.
+      fail-fast: false
+      matrix:
+        # Per-entry matrix from discover-rebuilds: only the moved entries.
+        # Each entry: {ref, version, line, isMain, baseDigests}. ref, line and
+        # isMain drive the rebuild; the tagging version is resolved from the
+        # entry's tree below, so the main entry never publishes a :main tag.
+        entry: ${{ fromJson(needs.discover.outputs.build-matrix).include }}
+        platform:
+          # Native runners per architecture; no QEMU emulation.
+          - name: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - name: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout the rebuild target
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.entry.ref }}
+
+      # The entry's real version, read from its own tree the way the v1
+      # single-ref rebuild reads it: main carries the version file on main,
+      # a tag entry carries it at the tag. Tags derive from this, not from
+      # matrix.version.
+      - name: Read version from config
+        id: version
+        uses: hawk-digital-environments/hawk-pipeline-actions/detect-version@v2
+        with:
+          strategy: version-json
+          version-json: <version-json path>
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # Imports the per-arch caches written by the release pipeline. A rebuild
+      # may only hit them partially, which just means a slower build - never a
+      # failure.
+      - name: Log in to the GitHub Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # GHCR image names are lowercase; the repository slug may not be.
+      - name: Compute the per-arch cache ref
+        id: cache
+        run: echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}:buildcache-${{ matrix.platform.name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push by digest
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          target: <dockerfile-target>
+          platforms: ${{ matrix.platform.platform }}
+          # Push the per-arch manifest unnamed; the merge step attaches the
+          # tags to the combined manifest.
+          outputs: type=image,name=<image>,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ steps.cache.outputs.ref }}
+
+      - name: Export the digest and the resolved version
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          printf '%s' "${{ steps.push.outputs.digest }}" > "${{ runner.temp }}/digests/${{ matrix.entry.ref }}-${{ matrix.platform.name }}"
+          printf '%s' "${{ steps.version.outputs.version }}" > "${{ runner.temp }}/digests/${{ matrix.entry.ref }}.version"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.entry.ref }}-${{ matrix.platform.name }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge manifests and publish tags
+    runs-on: ubuntu-latest
+    needs: [ discover, build ]
+    if: needs.discover.outputs.build-needed == 'true'
+    permissions:
+      contents: read
+    outputs:
+      merged-digests: ${{ steps.merge.outputs.merged-digests }}
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - id: merge
+        name: Merge the per-arch manifests and publish the tags
+        env:
+          MATRIX: ${{ needs.discover.outputs.build-matrix }}
+          IMAGE: <image>
+        run: |
+          set -euo pipefail
+          mapfile -t ENTRIES < <(printf '%s' "$MATRIX" | jq -c '.include[]')
+
+          # Each entry re-pushes its exact version tag and refreshes its
+          # rolling line alias; the main entry additionally owns :latest. The
+          # version comes from the build job's detect-version step (main is
+          # tagged with the version it carries - never with a :main tag).
+          MERGED='['
+          FIRST=true
+          for ENTRY in "${ENTRIES[@]}"; do
+            REF=$(jq -r '.ref' <<<"$ENTRY")
+            VERSION=$(cat "digests/${REF}.version")
+            LINE=$(jq -r '.line' <<<"$ENTRY")
+            ISMAIN=$(jq -r '.isMain' <<<"$ENTRY")
+
+            ARGS=()
+            for TAG in "$IMAGE:$VERSION" "$IMAGE:$LINE"; do ARGS+=(--tag "$TAG"); done
+            if [ "$ISMAIN" = "true" ]; then ARGS+=(--tag "$IMAGE:latest"); fi
+            for ARCH in amd64 arm64; do
+              ARGS+=("$IMAGE@$(cat "digests/${REF}-${ARCH}")")
+            done
+            docker buildx imagetools create "${ARGS[@]}"
+
+            # The merged index digest: the registry serves exactly the bytes
+            # imagetools create stored, so hashing them reproduces the digest.
+            DIGEST="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | sha256sum | cut -d' ' -f1)"
+            echo "Rebuilt $REF -> $IMAGE:$VERSION ($DIGEST)"
+
+            if $FIRST; then FIRST=false; else MERGED+=','; fi
+            MERGED+="{\"ref\":\"$REF\",\"version\":\"$VERSION\",\"digest\":\"$DIGEST\"}"
+          done
+          MERGED+=']'
+
+          {
+            echo "merged-digests<<__JSON__"
+            echo "$MERGED"
+            echo "__JSON__"
+          } >> "$GITHUB_OUTPUT"
+
+  attest:
+    name: Attest ${{ matrix.ref }}
+    runs-on: ubuntu-latest
+    needs: [ discover, merge ]
+    if: needs.discover.outputs.build-needed == 'true'
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.build-matrix) }}
+    steps:
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Resolve the merged digest
+        id: digest
+        env:
+          MERGED: ${{ needs.merge.outputs.merged-digests }}
+          REF: ${{ matrix.ref }}
+        run: |
+          set -euo pipefail
+          DIGEST=$(printf '%s' "$MERGED" | jq -r --arg ref "$REF" '.[] | select(.ref == $ref) | .digest')
+          if [ -z "$DIGEST" ] || [ "$DIGEST" = "null" ]; then
+            echo "::error::No merged digest recorded for $REF."
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Generate artifact attestation
+        uses: actions/attest@v4
+        with:
+          subject-name: index.docker.io/<image>
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
+
+  notify:
+    name: Notify Discord
+    runs-on: ubuntu-latest
+    needs: [ discover, merge, attest ]
+    if: needs.discover.outputs.build-needed == 'true'
+    steps:
+      # One notification per run, summarizing every rebuilt entry - not one
+      # per entry.
+      - name: Summarize the rebuilt entries
+        id: summary
+        env:
+          MERGED: ${{ needs.merge.outputs.merged-digests }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          # Entries by resolved version; the main entry shows as "main (<version>)".
+          REBUILT=$(printf '%s' "$MERGED" | jq -r 'map(if .ref == "main" then "main (\(.version))" else .ref end) | join(", ")')
+          {
+            echo "body<<__BODY__"
+            echo "Digest freshness rebuild: the moved images were rebuilt and republished."
+            echo "Rebuilt: $REBUILT"
+            if [ -n "$REASON" ]; then echo "Reason: $REASON"; fi
+            echo "__BODY__"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: hawk-digital-environments/hawk-pipeline-actions/send-discord-notification@v2
+        with:
+          webhook-url: ${{ secrets.DISCORD_UPDATE_WEBHOOK_URL }}
+          release-name: "Image freshness rebuild"
+          release-body: ${{ steps.summary.outputs.body }}
+          release-url: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          content: "||@everyone|| ♻️ **<image>** images were rebuilt and republished."

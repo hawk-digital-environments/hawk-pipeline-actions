@@ -1,0 +1,55 @@
+name: Release 1 · Create branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release. Release and hotfix modes need full semver (X.Y.Z, e.g. 2.5.0); support mode carries the line instead (e.g. 2.4).'
+        required: true
+        type: string
+      mode:
+        description: '"release" cuts release/<version> from the source ref and assembles the changelog. "hotfix" cuts hotfix/<version> from the line''s newest tag, enforces the patch guard (newest patch + 1), and creates support/<line> lazily. "support" creates support/<line> from the line''s newest tag as optional early line creation.'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - hotfix
+          - support
+      source-ref:
+        description: 'Optional git ref (branch, tag, or SHA) to cut the branch from. Derived when omitted: the checked-out development branch for release, the line''s newest tag for hotfix and support.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  create-release-branch:
+    name: Create ${{ inputs.mode }} branch for ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.WORKFLOW_TOKEN }}
+
+      - uses: hawk-digital-environments/hawk-pipeline-actions/create-release-branch@v2
+        with:
+          version: ${{ inputs.version }}
+          mode: ${{ inputs.mode }}
+          source-ref: ${{ inputs.source-ref }}
+          changelog-dir: <changelog-dir>
+          version-json: <version-json path>
+          # ── Per-project modification point ──
+          # Optional shell script that runs in the repo root after the
+          # changelog and version files are updated, just before the
+          # "Prepare release" commit. HAWKI example (syncs the model-provider
+          # config into the production Docker setup):
+          # shell: |
+          #   rm -f _docker_production/config/model_providers.php
+          #   cp config/model_providers.php _docker_production/config/model_providers.php
+          #   rm -rf _docker_production/config/model_lists
+          #   cp -r config/model_lists _docker_production/config/model_lists
+          #   git add _docker_production/config/model_lists

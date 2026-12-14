@@ -1,0 +1,29 @@
+name: 'Run a command inside the app_test image'
+description: 'Builds the app_test Docker target and runs the command inside it'
+
+inputs:
+  command:
+    description: 'The command to run inside the image'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Build the test image
+      shell: bash
+      # `app_test` is the contract: the Dockerfile target that carries the
+      # sources, the dev dependencies, and the test tooling. Production never
+      # sees this layer. `bin/env` is a local development helper; it never
+      # runs in CI.
+      run: docker build --target app_test --tag <test-image-name> .
+
+    - name: Run the command inside the image
+      shell: bash
+      # phpunit.xml does not set the database, so the partial supplies the
+      # sqlite in-memory variables and a generated APP_KEY. The image itself
+      # carries no test credentials, and a composite action cannot use
+      # secrets — the suite needs none.
+      run: |
+        APP_KEY="base64:$(openssl rand -base64 32)"
+        docker run --rm -e APP_KEY -e DB_CONNECTION=sqlite -e DB_DATABASE=:memory: \
+          <test-image-name> ${{ inputs.command }}

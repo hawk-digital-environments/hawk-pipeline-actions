@@ -64,7 +64,9 @@ outputs:
   tag-list-maintained:
     description: >
       JSON object {line: {status, tags, alias}} for the current and supported
-      lines with all their bare-semver tags. Feeds the docs version page.
+      lines with all their bare-semver tags. Serves the rebuild workflow's run
+      report; the docs version page is generated separately and reads
+      maintained-versions and the repository tags directly.
   tag-list-frozen:
     description: >
       JSON object {line: {status, tags, alias}} for the frozen lines declared in

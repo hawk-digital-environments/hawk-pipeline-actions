@@ -1,0 +1,54 @@
+name: Docs · Deploy
+
+# Skeleton: deploy the project's documentation site to GitHub Pages when the
+# main branch moves. Fill in the project's docs toolchain below.
+#
+# The docs build is also where the generated version page hooks in - a
+# prebuild step that reads maintained-versions plus the repository's tags and
+# renders one page per line (status, tags, rolling alias) plus the :latest
+# pointer and upgrade guidance. Generation at docs-build time stays current
+# without scheduled commits; both events that change the page (releases,
+# support-set changes) already redeploy the docs.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'docs/**' # ← adjust to the project's docs source paths
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build-and-deploy:
+    name: Build and deploy docs
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # ── Per-project modification point: build the docs site ──
+      # Example for a Docusaurus site (HAWKI shape, site in
+      # _documentation.build/):
+      # - uses: actions/setup-node@v7
+      #   with:
+      #     node-version: 24
+      #     cache: npm
+      # - run: npm ci
+      # - run: npm run build   # the version-page prebuild hooks in here
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _documentation.build/build # ← adjust to the build output
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
