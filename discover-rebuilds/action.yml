@@ -1,0 +1,77 @@
+name: 'Discover Rebuilds'
+description: >
+  Computes the image rebuild matrix. Reads maintained-versions, enumerates the
+  repository's bare-semver tags per line, resolves each entry's current base-image
+  digests, compares them against the record of the entry's last build, and emits
+  only the moved entries plus the tag-list outputs for the docs version page.
+
+inputs:
+  maintained-versions-path:
+    description: 'Path to the maintained-versions file, relative to the workspace.'
+    required: false
+    default: '.github/pipeline/config/maintained-versions.json'
+  scope:
+    description: >
+      "supported" (default) checks the current and supported lines from
+      maintained-versions. "all" checks every bare-semver tag in the repository
+      (emergency base-image rebuilds).
+    required: false
+    default: 'supported'
+  force:
+    description: 'Skip the digest comparison and mark every entry as moved.'
+    required: false
+    default: 'false'
+  lines:
+    description: >
+      Optional comma-separated line filter, e.g. "2.5,2.4". Restricts the checked
+      entries to those lines. The main entry is only included when the current
+      line passes the filter, so a filtered run can never refresh :latest.
+    required: false
+    default: ''
+  record-source:
+    description: >
+      Where the last-build record is read from.
+        "provenance"   — buildx provenance attestation on the pushed image (default)
+        "last-updated" — Docker Hub last_updated timestamps (fallback, false positives)
+        "none"         — no record check, every entry is reported as moved
+    required: false
+    default: 'provenance'
+  image:
+    description: >
+      The published project image the record providers read, e.g.
+      "digitalenvironments/hawki" or "ghcr.io/owner/name". Required unless
+      record-source is "none". The "provenance" provider reads the image's
+      buildx attestation, "last-updated" its Docker Hub timestamps.
+    required: false
+    default: ''
+  base-images:
+    description: >
+      Optional explicit base image list (comma or newline separated "image:tag"
+      refs) used for every entry instead of parsing each tag's Dockerfile.
+    required: false
+    default: ''
+
+outputs:
+  build-matrix:
+    description: >
+      JSON object {include: [...]} containing ONLY the moved entries. Each entry:
+      {ref, version, line, isMain, baseDigests}. ref/version is the git tag or
+      "main"; baseDigests maps each base image ref to its current digest.
+  build-needed:
+    description: '"true" iff the matrix contains at least one entry.'
+  skipped-tags:
+    description: 'JSON array of {tag, reason} for tags excluded from the check.'
+  tag-list-maintained:
+    description: >
+      JSON object {line: {status, tags, alias}} for the current and supported
+      lines with all their bare-semver tags. Feeds the docs version page.
+  tag-list-frozen:
+    description: >
+      JSON object {line: {status, tags, alias}} for the frozen lines declared in
+      maintained-versions with their tags.
+  tag-list-all:
+    description: 'JSON array of every bare-semver tag in the repository, newest first.'
+
+runs:
+  using: 'node24'
+  main: 'dist/index.js'
