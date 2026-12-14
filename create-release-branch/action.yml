@@ -1,10 +1,34 @@
 name: 'Create Release Branch'
-description: 'Prepares a release branch from the current branch with changelog and version management.'
+description: 'Prepares a release, hotfix, or support branch from the source ref with changelog and version management.'
 
 inputs:
   version:
-    description: 'Version to release (semver, e.g. 2.1.0)'
+    description: >
+      Version to release. Release and hotfix modes require full semver (X.Y.Z, e.g. 2.1.0).
+      Support mode carries the line instead: give major.minor (e.g. 2.4); a full version is
+      also accepted and its patch part is ignored.
     required: true
+  mode:
+    description: >
+      What to create. "release" (default): cuts release/<version> from the source ref and
+      assembles the changelog from next.md. "hotfix": cuts hotfix/<version> from the line's
+      newest tag, enforces the patch version guard (the requested patch must be the line's
+      newest patch plus one), and creates support/<major.minor> lazily if it does not exist
+      yet; no changelog assembly happens — the fix pull request authors
+      <changelog-dir>/<version>.md on the branch directly. "support": creates
+      support/<major.minor> from the line's newest tag as optional early line creation and
+      does nothing else.
+    required: false
+    default: 'release'
+  source-ref:
+    description: >
+      The git ref (branch, tag, or SHA) to cut the new branch from. When set, the action
+      fetches and checks out this ref before cutting, so the caller does not depend on
+      checkout wiring. When omitted, the source is derived: the checked-out HEAD for
+      release mode (expected to be "development"), the line's newest tag for hotfix and
+      support mode.
+    required: false
+    default: ''
   changelog-dir:
     description: 'Path to the changelog directory, relative to the repository root'
     required: false
@@ -26,12 +50,14 @@ inputs:
     description: >
       Path to a custom Markdown template file (relative to the repository root) that replaces
       next.md after each release. If omitted, the built-in default template is used.
+      Only used in release mode.
     required: false
     default: ''
   next-upgrade-template:
     description: >
       Path to a custom Markdown template file (relative to the repository root) that replaces
       next-upgrade.md after each release. If omitted, the built-in default template is used.
+      Only used in release mode.
     required: false
     default: ''
   shell:

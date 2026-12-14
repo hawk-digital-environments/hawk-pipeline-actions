@@ -30409,6 +30409,10 @@ const marked = __nccwpck_require__(8022);
 const DEFAULT_NEXT_TEMPLATE = fs.readFileSync(__nccwpck_require__.ab + "next-template.md", 'utf8');
 const DEFAULT_NEXT_UPGRADE_TEMPLATE = fs.readFileSync(__nccwpck_require__.ab + "next-upgrade-template.md", 'utf8');
 
+const MODES = ['release', 'hotfix', 'support'];
+const LINE_PATTERN = /^(\d+)\.(\d+)$/;
+const SOURCE_REF_PATTERN = /^[\w.\-/]+$/;
+
 /**
  * Processes a markdown changelog file in two stages:
  *
@@ -30533,14 +30537,132 @@ function resolveTemplate(inputPath, defaultTemplate, workspace, inputName) {
     return content;
 }
 
+/**
+ * Parses the "version" input in support mode, where it carries the line rather than a
+ * patch version. Accepts major.minor (e.g. "2.4"); a full semver (e.g. "2.4.0") is also
+ * accepted and its patch part is ignored.
+ *
+ * @param {string} input - The raw "version" input.
+ * @returns {string|null} The line as "major.minor", or null when neither form matches.
+ */
+function parseSupportLine(input) {
+    const lineMatch = input.match(LINE_PATTERN);
+    if (lineMatch) return `${lineMatch[1]}.${lineMatch[2]}`;
+    if (semver.valid(input)) return `${semver.major(input)}.${semver.minor(input)}`;
+    return null;
+}
+
+/**
+ * Resolves the newest tag of a version line (e.g. "2.4") from the remote with
+ * `git ls-remote --tags`, the same technique detect-version uses.
+ * Fails the action when the line has no tags on the remote.
+ *
+ * @param {string} line - The major.minor line, e.g. "2.4".
+ * @param {string} mode - The action mode, used in error messages.
+ * @param {string} workspace - Absolute path to GITHUB_WORKSPACE.
+ * @returns {{name: string, clean: string}} The raw tag name and its cleaned semver.
+ */
+function resolveLineNewestTag(line, mode, workspace) {
+    let raw;
+    try {
+        raw = execSync(`git ls-remote --tags origin "refs/tags/${line}.*"`, {
+            cwd: workspace,
+            stdio: 'pipe'
+        }).toString();
+    } catch (error) {
+        core.setFailed(`Could not list remote tags for line ${line}: ${error.message}`);
+        process.exit(1);
+    }
+
+    const names = raw.split('\n')
+        .filter(Boolean)
+        .map(row => row.split('\t')[1])
+        .filter(ref => ref && ref.startsWith('refs/tags/'))
+        .map(ref => ref.replace('refs/tags/', '').replace(/\^\{\}$/, ''));
+
+    const [lineMajor, lineMinor] = line.split('.').map(Number);
+    const tags = [...new Set(names)]
+        .map(name => ({ name, clean: semver.clean(name) }))
+        .filter(tag => tag.clean !== null)
+        .filter(tag => !semver.prerelease(tag.clean))
+        .filter(tag => semver.major(tag.clean) === lineMajor && semver.minor(tag.clean) === lineMinor)
+        .sort((a, b) => semver.rcompare(a.clean, b.clean));
+
+    if (tags.length === 0) {
+        core.setFailed(
+            `No tags found for line ${line} on the remote. ` +
+            (mode === 'hotfix'
+                ? 'A patch version is derived from the line\'s newest tag, so a hotfix is impossible without one.'
+                : 'A support branch is cut from the line\'s newest tag — pass "source-ref" explicitly to override.')
+        );
+        process.exit(1);
+    }
+
+    return tags[0];
+}
+
+/**
+ * Version guard for hotfix mode: the requested patch must be exactly the line's
+ * newest patch plus one (2.4.5 → 2.4.6). A patch version is derived, never chosen.
+ */
+function assertPatchFollowsNewestTag(version, lineNewestTag) {
+    const newest = lineNewestTag.clean;
+    const line = `${semver.major(newest)}.${semver.minor(newest)}`;
+    const expected = `${line}.${semver.patch(newest) + 1}`;
+
+    if (version !== expected) {
+        core.setFailed(
+            `Version guard: "${version}" is not the next patch of line ${line}. ` +
+            `Its newest tag is "${newest}", so the next patch release must be "${expected}". ` +
+            'A patch version is derived from the line, never chosen.'
+        );
+        process.exit(1);
+    }
+    core.info(`Version guard passed: ${version} is the next patch after "${newest}".`);
+}
+
+/**
+ * Lazily creates support/<line> from the line's newest tag on the line's first hotfix.
+ * Skips quietly when the branch already exists on the remote.
+ */
+function ensureSupportBranch(line, lineNewestTag, workspace) {
+    const supportBranch = `support/${line}`;
+
+    try {
+        execSync(`git ls-remote --exit-code origin refs/heads/${supportBranch}`, {
+            cwd: workspace,
+            stdio: 'pipe'
+        });
+        core.info(`Support branch "${supportBranch}" already exists on the remote — skipping creation.`);
+        return;
+    } catch {
+        // Not on the remote yet — create it below.
+    }
+
+    const tag = lineNewestTag.name;
+    execSync(`git fetch origin +refs/tags/${tag}:refs/tags/${tag}`, { cwd: workspace, stdio: 'inherit' });
+    const sha = execSync(`git rev-parse "${tag}^{commit}"`, { cwd: workspace, stdio: 'pipe' }).toString().trim();
+    execSync(`git push origin ${sha}:refs/heads/${supportBranch}`, { cwd: workspace, stdio: 'inherit' });
+    core.info(`Created support branch "${supportBranch}" at tag ${tag} (${sha.slice(0, 12)}).`);
+}
+
 async function run() {
     const version = core.getInput('version', { required: true });
+    const mode = (core.getInput('mode') || 'release').toLowerCase();
+    const sourceRef = core.getInput('source-ref');
     const changelogDir = core.getInput('changelog-dir') || '_changelog';
     const versionJson = core.getInput('version-json');
     const versionUpdater = core.getInput('version-updater');
     const nextTemplatePath = core.getInput('next-template');
     const nextUpgradeTemplatePath = core.getInput('next-upgrade-template');
     const shellScript = core.getInput('shell');
+
+    if (!MODES.includes(mode)) {
+        core.setFailed(
+            `Unknown mode "${mode}". Valid options are: ${MODES.map(m => `"${m}"`).join(', ')}.`
+        );
+        return;
+    }
 
     if (versionJson && versionUpdater) {
         core.setFailed(
@@ -30549,52 +30671,121 @@ async function run() {
         return;
     }
 
-    if (!semver.valid(version)) {
+    let line = null;
+    if (mode === 'support') {
+        line = parseSupportLine(version);
+        if (!line) {
+            core.setFailed(
+                `"${version}" is not a valid line for support mode. ` +
+                'Provide the major.minor line (e.g. 2.4). A full version (e.g. 2.4.0) is also accepted; its patch part is ignored.'
+            );
+            return;
+        }
+    } else if (!semver.valid(version)) {
         core.setFailed(
             `"${version}" is not a valid semver version. ` +
             'Please provide a version in the format X.Y.Z (e.g. 2.1.0).'
         );
         return;
+    } else {
+        line = `${semver.major(version)}.${semver.minor(version)}`;
     }
 
+    if (sourceRef && !SOURCE_REF_PATTERN.test(sourceRef)) {
+        core.setFailed(
+            `"${sourceRef}" is not a valid git ref for "source-ref". Expected a branch, tag, or SHA.`
+        );
+        return;
+    }
+
+    const branchName = mode === 'release' ? `release/${version}`
+        : mode === 'hotfix' ? `hotfix/${version}`
+        : `support/${line}`;
+
     const workspace = process.env.GITHUB_WORKSPACE;
-    const sourceBranch = process.env.GITHUB_REF_NAME;
     const changelogDirPath = path.join(workspace, changelogDir);
-    const releaseBranch = `release/${version}`;
     const execOpts = { cwd: workspace, stdio: 'inherit' };
 
-    const NEXT_TEMPLATE = resolveTemplate(nextTemplatePath, DEFAULT_NEXT_TEMPLATE, workspace, 'next-template');
-    const NEXT_UPGRADE_TEMPLATE = resolveTemplate(nextUpgradeTemplatePath, DEFAULT_NEXT_UPGRADE_TEMPLATE, workspace, 'next-upgrade-template');
+    // The line's newest tag anchors the version guard, the lazy support branch, and the derived source.
+    let lineNewestTag = null;
+    if (mode === 'hotfix' || (mode === 'support' && !sourceRef)) {
+        lineNewestTag = resolveLineNewestTag(line, mode, workspace);
+    }
 
-    core.info(`Creating "${releaseBranch}" from "${sourceBranch}".`);
+    if (mode === 'hotfix') {
+        assertPatchFollowsNewestTag(version, lineNewestTag);
+    }
+
+    // The next.md templates only matter for release mode's changelog assembly.
+    const NEXT_TEMPLATE = mode === 'release'
+        ? resolveTemplate(nextTemplatePath, DEFAULT_NEXT_TEMPLATE, workspace, 'next-template')
+        : null;
+    const NEXT_UPGRADE_TEMPLATE = mode === 'release'
+        ? resolveTemplate(nextUpgradeTemplatePath, DEFAULT_NEXT_UPGRADE_TEMPLATE, workspace, 'next-upgrade-template')
+        : null;
 
     try {
-        execSync(`git ls-remote --exit-code origin refs/heads/${releaseBranch}`, {
+        execSync(`git ls-remote --exit-code origin refs/heads/${branchName}`, {
             cwd: workspace,
             stdio: 'pipe'
         });
         core.setFailed(
-            `Branch "${releaseBranch}" already exists on the remote. ` +
+            `Branch "${branchName}" already exists on the remote. ` +
             'Delete it first, or choose a different version.'
         );
         return;
     } catch {
-        core.info(`No existing "${releaseBranch}" found — proceeding.`);
+        core.info(`No existing "${branchName}" found — proceeding.`);
     }
 
-    const versionMdPath = path.join(changelogDirPath, `${version}.md`);
-    if (fs.existsSync(versionMdPath)) {
-        core.setFailed(
-            `${changelogDir}/${version}.md already exists. ` +
-            'Did you already prepare this release? Remove the file if you want to start over.'
-        );
+    if (mode !== 'support') {
+        const versionMdPath = path.join(changelogDirPath, `${version}.md`);
+        if (fs.existsSync(versionMdPath)) {
+            core.setFailed(
+                `${changelogDir}/${version}.md already exists. ` +
+                'Did you already prepare this release? Remove the file if you want to start over.'
+            );
+            return;
+        }
+    }
+
+    if (mode === 'hotfix') {
+        ensureSupportBranch(line, lineNewestTag, workspace);
+    }
+
+    let fetchRef = null;
+    let sourceDescription;
+    if (sourceRef) {
+        fetchRef = sourceRef;
+        sourceDescription = `"${sourceRef}" (source-ref)`;
+    } else if (mode === 'release') {
+        sourceDescription = `the checked-out HEAD (${process.env.GITHUB_REF_NAME || 'unknown ref'}, expected to be "development")`;
+    } else {
+        fetchRef = `refs/tags/${lineNewestTag.name}`;
+        sourceDescription = `the line's newest tag "${lineNewestTag.name}"`;
+    }
+
+    core.info(`Creating "${branchName}" (mode: ${mode}) from ${sourceDescription}.`);
+
+    if (fetchRef) {
+        execSync(`git fetch origin ${fetchRef}`, execOpts);
+        execSync(`git checkout -b ${branchName} FETCH_HEAD`, execOpts);
+    } else {
+        execSync(`git checkout -b ${branchName}`, execOpts);
+    }
+
+    if (mode === 'release') {
+        processNextMd(changelogDirPath, version, NEXT_TEMPLATE);
+        processNextUpgradeMd(changelogDirPath, version, NEXT_UPGRADE_TEMPLATE);
+    }
+    // Hotfix mode performs no changelog assembly: the fix pull request authors
+    // <version>.md on the branch directly, and next.md on development keeps accumulating.
+
+    if (mode === 'support') {
+        execSync(`git push origin ${branchName}`, execOpts);
+        core.info(`Support branch "${branchName}" created and pushed.`);
         return;
     }
-
-    execSync(`git checkout -b ${releaseBranch}`, execOpts);
-
-    processNextMd(changelogDirPath, version, NEXT_TEMPLATE);
-    processNextUpgradeMd(changelogDirPath, version, NEXT_UPGRADE_TEMPLATE);
 
     await updateVersion(version, versionJson, versionUpdater, workspace);
 
@@ -30620,9 +30811,9 @@ async function run() {
     }
 
     execSync(`git commit -m "chore: Prepare release v${version}"`, execOpts);
-    execSync(`git push origin ${releaseBranch}`, execOpts);
+    execSync(`git push origin ${branchName}`, execOpts);
 
-    core.info(`Branch "${releaseBranch}" created and pushed. Ready for trigger-release.`);
+    core.info(`Branch "${branchName}" created and pushed. Ready for merge-and-tag.`);
 }
 
 function processNextMd(changelogDirPath, version, nextTemplate) {
