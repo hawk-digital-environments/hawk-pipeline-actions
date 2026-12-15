@@ -24,6 +24,9 @@ runs:
       # carries no test credentials, and a composite action cannot use
       # secrets — the suite needs none.
       run: |
-        APP_KEY="base64:$(openssl rand -base64 32)"
+        # export: `docker run -e APP_KEY` reads the variable from the docker
+        # child process's environment; an unexported bash variable is
+        # invisible to it and the suite would run without a key.
+        export APP_KEY="base64:$(openssl rand -base64 32)"
         docker run --rm -e APP_KEY -e DB_CONNECTION=sqlite -e DB_DATABASE=:memory: \
           <test-image-name> ${{ inputs.command }}
