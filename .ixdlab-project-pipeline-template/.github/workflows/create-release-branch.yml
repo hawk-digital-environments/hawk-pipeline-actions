@@ -42,6 +42,10 @@ jobs:
           source-ref: ${{ inputs.source-ref }}
           changelog-dir: <changelog-dir>
           version-json: <version-json path>
+          # Pin the skeletons to the repository's own files so the compiler and
+          # bin/changelog always work from the same section list
+          next-template: _changelog/next.md
+          next-upgrade-template: _changelog/next-upgrade.md
           # ── Per-project modification point ──
           # Optional shell script that runs in the repo root after the
           # changelog and version files are updated, just before the

@@ -7,9 +7,10 @@ consistently across every repository that adopts it.
 
 Distribution is copy-based: every project owns its workflow files. This repository
 ships the shared logic as actions plus a template directory
-(`.ixdlab-project-pipeline-template/`) holding the skeleton workflows and the
-partials a project copies into `.github/` and adjusts. A new project can adopt the
-whole release cycle from this README and the template alone.
+(`.ixdlab-project-pipeline-template/`) that mirrors a project repository —
+`.github/workflows/`, `.github/pipeline/`, `bin/changelog` — and is copied onto
+the repository root in one step. A new project can adopt the whole release cycle
+from this README and the template alone.
 
 ---
 
@@ -23,7 +24,7 @@ whole release cycle from this README and the template alone.
 | `validate-release-branch` accepts `hotfix/x.y.z` branches and rejects `support/x.y` with guidance | Run release 2 from the `hotfix/x.y.z` branch, never from the support branch. |
 | `detect-version` gains the optional `line` filter for the `changelog` strategy | Only needed when several lines' changelog files coexist. |
 | New action **`discover-rebuilds`** | Powers the weekly image freshness check. |
-| New template directory **`.ixdlab-project-pipeline-template/`** | Copy its skeletons into `.github/workflows/` and its partials into `.github/pipeline/`. |
+| New template directory **`.ixdlab-project-pipeline-template/`** | Copy the whole tree onto your repository root in one step — it mirrors `.github/` and `bin/`. |
 | `v1` is frozen and keeps working | Consumers pin `@v1` or `@v2`; nothing changes until a project migrates. |
 
 ---
@@ -147,8 +148,8 @@ Rules:
 
 ## Adopting the pipeline
 
-A new project adopts the release cycle in one change: copy the templates, adjust
-the marked parts, pin `@v2`.
+A new project adopts the release cycle in one change: copy the template tree
+onto the repository root, adjust the marked parts, pin `@v2`.
 
 ### 1. Secrets
 
@@ -168,10 +169,17 @@ the marked parts, pin `@v2`.
 
 ### 2. Copy the template
 
-- Copy everything under `.ixdlab-project-pipeline-template/workflows/` into your
-  repository's `.github/workflows/`.
-- Copy `.ixdlab-project-pipeline-template/pipeline/` into your repository's
-  `.github/pipeline/`.
+The template mirrors a repository layout, so adoption is one copy. From your
+repository root, with a checkout of `hawk-pipeline-actions` available:
+
+```bash
+cp -r <actions-checkout>/.ixdlab-project-pipeline-template/. .
+```
+
+Then review the diff before committing. The template's own `README.md` is its
+documentation, not a project file — restore your project's README after the
+copy, or skip that one file. Drop the workflows you do not use yet — you can
+adopt the release flows one at a time.
 
 The skeletons are deliberately thin. The designated parts carry the placeholders
 below; everything else works as copied.
@@ -220,7 +228,12 @@ production never sees this layer. Only the run command differs per project.
 
 Add the changelog directory with the two working files
 (see [Changelog convention](#changelog-convention) for the file contents and the
-processing rules).
+processing rules). Then create the fragment directories: run
+`bin/changelog add "first-entry"` once and fill the fragment — or delete the
+file, the directory and its `.gitignore` stay — or create `_changelog/next/`
+and `_changelog/next-upgrade/` by hand, each with the `.gitignore` pattern from
+[Fragment mode](#fragment-mode). Creating `next/` switches the repository to
+fragment mode.
 
 ### 7. Pin to `@v2`
 
@@ -251,34 +264,38 @@ before any pull request exists.
 ```
 .ixdlab-project-pipeline-template/
 ├── README.md
-├── workflows/
-│   ├── pr-gate.yml
-│   ├── create-release-branch.yml
-│   ├── trigger-release.yml
-│   ├── publish-version.yml
-│   ├── check-and-rebuild-supported.yml
-│   ├── rebuild-existing-image.yml
-│   └── publish-documentation.yml
-└── pipeline/
-    ├── actions/
-    │   └── run-test-suite/
-    │       └── action.yml
-    └── config/
-        └── maintained-versions.example.json
+├── .github/
+│   ├── workflows/
+│   │   ├── pr-gate.yml
+│   │   ├── create-release-branch.yml
+│   │   ├── trigger-release.yml
+│   │   ├── publish-version.yml
+│   │   ├── check-and-rebuild-supported.yml
+│   │   ├── rebuild-existing-image.yml
+│   │   └── publish-documentation.yml
+│   └── pipeline/
+│       ├── actions/
+│       │   └── run-test-suite/
+│       │       └── action.yml
+│       └── config/
+│           └── maintained-versions.example.json
+└── bin/
+    └── changelog
 ```
 
 | File | What it does | Placeholders |
 |------|--------------|--------------|
 | `README.md` | Per-file notes for the template itself | — |
-| `workflows/pr-gate.yml` | The pull-request gate: change detection, conditional suite jobs, aggregation check. Adjust the path filters and the job list to your project. | `<dockerfile-target>`, `<test-image-name>` (through the partial it calls) |
-| `workflows/create-release-branch.yml` | Manual dispatch that calls `create-release-branch@v2` with `version`, `mode`, and `source-ref` inputs. | `<version-json path>`, `<changelog-dir>` |
-| `workflows/trigger-release.yml` | Manual dispatch run from the branch being released: validate, run the suite and a Docker build test, then `merge-and-tag@v2`. The file keeps its v1 name; the action it calls is `merge-and-tag`. | `<changelog-dir>`, `<version-json path>` |
-| `workflows/publish-version.yml` | Tag-push pipeline: build and push the multi-arch image, attest, create the GitHub Release, notify Discord. The designated `latest` gate lives here. | `<image>`, `<docs-base-url>`, `<changelog-dir>` |
-| `workflows/check-and-rebuild-supported.yml` | Weekly freshness check plus manual dispatch: `discover-rebuilds@v2`, then one rebuild job per moved entry. | `<image>` |
-| `workflows/rebuild-existing-image.yml` | Manual single-ref emergency rebuild (`rebuild_ref` + `reason`). | `<image>` |
-| `workflows/publish-documentation.yml` | Docs build and deploy to GitHub Pages, including the generated version page. | — |
-| `pipeline/actions/run-test-suite/action.yml` | Local composite action: builds the `app_test` target and runs a passed command inside it. Called by the gate and release workflows with `uses: ./.github/pipeline/actions/run-test-suite`. | `<dockerfile-target>`, `<test-image-name>` |
-| `pipeline/config/maintained-versions.example.json` | The schema example a project copies to `maintained-versions.json`. | — |
+| `.github/workflows/pr-gate.yml` | The pull-request gate: change detection, conditional suite jobs, aggregation check. Adjust the path filters and the job list to your project. | `<dockerfile-target>`, `<test-image-name>` (through the partial it calls) |
+| `.github/workflows/create-release-branch.yml` | Manual dispatch that calls `create-release-branch@v2` with `version`, `mode`, and `source-ref` inputs. Pins `next-template`/`next-upgrade-template` to the repository's own skeletons. | `<version-json path>`, `<changelog-dir>` |
+| `.github/workflows/trigger-release.yml` | Manual dispatch run from the branch being released: validate, run the suite and a Docker build test, then `merge-and-tag@v2`. The file keeps its v1 name; the action it calls is `merge-and-tag`. | `<changelog-dir>`, `<version-json path>` |
+| `.github/workflows/publish-version.yml` | Tag-push pipeline: build and push the multi-arch image, attest, create the GitHub Release, notify Discord. The designated `latest` gate lives here. | `<image>`, `<docs-base-url>`, `<changelog-dir>` |
+| `.github/workflows/check-and-rebuild-supported.yml` | Weekly freshness check plus manual dispatch: `discover-rebuilds@v2`, then one rebuild job per moved entry. | `<image>` |
+| `.github/workflows/rebuild-existing-image.yml` | Manual single-ref emergency rebuild (`rebuild_ref` + `reason`). | `<image>` |
+| `.github/workflows/publish-documentation.yml` | Docs build and deploy to GitHub Pages, including the generated version page. | — |
+| `.github/pipeline/actions/run-test-suite/action.yml` | Local composite action: builds the `app_test` target and runs a passed command inside it. Called by the gate and release workflows with `uses: ./.github/pipeline/actions/run-test-suite`. | `<dockerfile-target>`, `<test-image-name>` |
+| `.github/pipeline/config/maintained-versions.example.json` | The schema example a project copies to `maintained-versions.json`. | — |
+| `bin/changelog` | The changelog-fragment authoring helper: copies the skeleton minus its H1 into a new fragment and stages it. See [Fragment mode](#fragment-mode). | — |
 
 ---
 
@@ -769,6 +786,54 @@ Rules:
   `merge-and-tag` refuses to run the release without it. A patch never sweeps the
   pending entries of another line — accumulation never mixes lines.
 
+### Fragment mode
+
+When the changelog directory contains a `next/` directory, the pipeline
+switches to changelog fragments: one small file per pull request instead of a
+shared `next.md`. A repository without `next/` keeps the single-file behavior
+above, unchanged — fragment mode is opt-in per repository.
+
+- `_changelog/next/` holds changelog fragments, `_changelog/next-upgrade/`
+  holds upgrade fragments. Each directory carries a `.gitignore` that keeps it
+  tracked without a keep-file and keeps stray non-markdown files out of git:
+
+  ```
+  *
+  !.gitignore
+  !*.md
+  ```
+
+- The skeletons `_changelog/next.md` and `_changelog/next-upgrade.md` declare
+  the sections and are never edited by a pull request. A fragment is an exact
+  copy of the skeleton minus the H1: the contributor fills in the sections that
+  apply and leaves the rest as hints (one fragment per change, not per
+  category).
+- Filename: `<YYYYMMDD-HHMMSS>-<slug>.md`. The timestamp orders the fragments
+  in the compiled notes; the slug makes the file identifiable months later.
+- Links are written relative to the fragment's own path —
+  `../../_documentation/…` is correct at pull-request review time; the compiler
+  rewrites the depth for the compiled file's location in `_changelog/`.
+- Create and stage a fragment with the helper the template ships:
+
+  ```bash
+  bin/changelog add "fix-slider"             # → _changelog/next/…-fix-slider.md
+  bin/changelog add "migrate-paths" --upgrade  # → _changelog/next-upgrade/…
+  ```
+
+  A pull request that needs upgrade steps AND changelog sections writes two
+  fragments, one per directory.
+- At release time the compiler assembles the fragments into
+  `_changelog/<version>.md` (and `<version>-upgrade.md` when upgrade fragments
+  exist), ordered by filename timestamp with the sections emitted in skeleton
+  order — then deletes the fragments it consumed. `create-release-branch`
+  compiles normal releases (Release 1); `merge-and-tag` compiles hotfixes on
+  the branch, before the merge and the tag (Release 2). Because assembly
+  deletes what it consumed, the bookkeeping sync back to `development` merges
+  conflict-free — git never conflicts on files the other branch never had. The
+  create workflow pins `next-template: _changelog/next.md` and
+  `next-upgrade-template: _changelog/next-upgrade.md` so the compiler always
+  validates against the same skeletons `bin/changelog` copies from.
+
 ---
 
 ## Version management
@@ -852,9 +917,10 @@ they run without it — the version bump and branch cut only.
 
 Per repository, in one change. `v1` keeps working until you merge it.
 
-- [ ] Copy the skeletons from `.ixdlab-project-pipeline-template/workflows/` into
-      `.github/workflows/`.
-- [ ] Copy the partials: `pipeline/` → `.github/pipeline/`.
+- [ ] Copy the template tree onto the repository root in one step:
+      `cp -r <actions-checkout>/.ixdlab-project-pipeline-template/. .` — it
+      mirrors `.github/workflows/`, `.github/pipeline/`, and `bin/`. Keep your
+      project README (the template ships its own).
 - [ ] Replace the placeholders (`<image>`, `<docs-base-url>`,
       `<version-json path>`, `<changelog-dir>`, `<dockerfile-target>`,
       `<test-image-name>`).

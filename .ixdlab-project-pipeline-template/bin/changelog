@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Authoring helper for changelog fragments: copies the skeleton minus its H1
+# into _changelog/next/ (or next-upgrade/ with --upgrade) and stages it.
+# Needs bash, awk, date, git — no Docker, no language runtime, no network.
+set -euo pipefail
+
+usage() {
+	cat <<'EOF'
+bin/changelog — create a changelog fragment and stage it
+
+Usage:
+  bin/changelog                               this help
+  bin/changelog help | -h                     same
+  bin/changelog add                           prompt for the slug
+  bin/changelog add "<slug>" [--upgrade]      create the fragment
+
+Directories:
+  _changelog/next/<YYYYMMDD-HHMMSS>-<slug>.md          changelog fragments
+  _changelog/next-upgrade/<YYYYMMDD-HHMMSS>-<slug>.md  upgrade fragments
+  (--upgrade targets next-upgrade/ and reads the next-upgrade.md skeleton.)
+
+What it does:
+  Copies the skeleton (_changelog/next.md, or _changelog/next-upgrade.md with
+  --upgrade) minus its H1 into a new fragment and runs git add on it. It never
+  touches the skeleton, never edits an existing fragment, never compiles.
+
+The rules:
+  - One fragment per pull request. Fill in the sections that apply and leave
+    the rest as hints.
+  - Write links relative to the fragment's own path: ../../_documentation/…
+    (the compiler rewrites the depth for the compiled file's location).
+  - Each fragment directory carries a .gitignore with the pattern
+      *
+      !.gitignore
+      !*.md
+    so the directory stays tracked and stray non-markdown files stay out of git.
+  - When a change needs no changelog entry, add the skip-changelog label to
+    the pull request instead.
+
+Environment:
+  CHANGELOG_DIR    override the changelog directory (default _changelog)
+EOF
+}
+
+die() {
+	printf 'error: %s\n' "$1" >&2
+	exit 1
+}
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CHANGELOG_DIR="${CHANGELOG_DIR:-_changelog}"
+
+if [[ $# -eq 0 || "$1" == "help" || "$1" == "-h" || "$1" == "--help" ]]; then
+	usage
+	exit 0
+fi
+
+if [[ "$1" != "add" ]]; then
+	printf 'unknown command: %s\n\n' "$1" >&2
+	usage
+	exit 1
+fi
+
+shift
+upgrade=0
+slug=""
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--upgrade)
+		upgrade=1
+		shift
+		;;
+	*)
+		[[ -z "$slug" ]] || die "unexpected extra argument: $1"
+		slug="$1"
+		shift
+		;;
+	esac
+done
+
+if [[ -z "$slug" ]]; then
+	read -r -p 'Slug for the fragment: ' slug || slug=""
+	[[ -n "$slug" ]] || die "no slug given — usage: bin/changelog add \"<slug>\" [--upgrade]"
+fi
+
+[[ "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] ||
+	die "invalid slug '$slug' — use lowercase letters, digits, and hyphens (^[a-z0-9]+(-[a-z0-9]+)*\$)"
+
+git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
+	die "$REPO_ROOT is not a git repository"
+
+if [[ "$upgrade" -eq 1 ]]; then
+	skeleton_name="next-upgrade.md"
+	fragment_dir="$CHANGELOG_DIR/next-upgrade"
+else
+	skeleton_name="next.md"
+	fragment_dir="$CHANGELOG_DIR/next"
+fi
+
+skeleton="$REPO_ROOT/$CHANGELOG_DIR/$skeleton_name"
+[[ -f "$skeleton" ]] ||
+	die "skeleton not found: $CHANGELOG_DIR/$skeleton_name — create it first (see the changelog convention in the actions README)"
+
+timestamp="$(date +%Y%m%d-%H%M%S)"
+target="$fragment_dir/$timestamp-$slug.md"
+[[ ! -e "$REPO_ROOT/$target" ]] ||
+	die "target already exists: $target — a same-second rerun must not overwrite a staged fragment; change the slug or wait a second"
+
+frag_dir_path="$REPO_ROOT/$fragment_dir"
+created_gitignore=0
+mkdir -p "$frag_dir_path"
+if [[ ! -f "$frag_dir_path/.gitignore" ]]; then
+	printf '*\n!.gitignore\n!*.md\n' >"$frag_dir_path/.gitignore"
+	created_gitignore=1
+fi
+
+# Strip the H1 (the first "# " line) and a blank line directly after it.
+awk '
+	!done && /^# / {
+		done = 1
+		if ((getline nxt) > 0) {
+			sub(/\r$/, "", nxt)
+			if (nxt != "") print nxt
+		}
+		next
+	}
+	{ print }
+' "$skeleton" >"$REPO_ROOT/$target"
+
+git -C "$REPO_ROOT" add "$target"
+if [[ "$created_gitignore" -eq 1 ]]; then
+	git -C "$REPO_ROOT" add "$fragment_dir/.gitignore"
+fi
+
+printf 'Created and staged %s\n\n' "$target"
+printf 'Fill in the sections that apply and leave the rest as hints. Sections from %s:\n\n' "$CHANGELOG_DIR/$skeleton_name"
+grep -E '^(##|###) ' "$skeleton" || true

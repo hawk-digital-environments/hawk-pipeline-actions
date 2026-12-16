@@ -2,21 +2,38 @@
 
 Skeleton set for adopting the `hawk-pipeline-actions` v2 release cycle. This
 directory is not an action: the dot prefix keeps GitHub Actions from scanning
-it. Projects copy the files out of it — distribution is copy-based, and each
-project owns its workflow files afterwards.
+it. It mirrors a project repository one to one — `.github/workflows/`,
+`.github/pipeline/`, `bin/changelog` — so adoption is a single copy onto the
+repository root. Distribution is copy-based, and each project owns its files
+afterwards.
 
 ## Adopting
 
-1. Copy `workflows/*.yml` into your repository's `.github/workflows/` and drop
-   the workflows you do not use yet (you can adopt the release flows one at a
-   time).
-2. Copy `pipeline/` into your repository's `.github/pipeline/`.
-3. Create `.github/pipeline/config/maintained-versions.json` from
-   `pipeline/config/maintained-versions.example.json` and declare your support
-   set.
-4. Replace every `<placeholder>` listed below.
-5. Fill the per-project modification points marked with comments in the
+1. From your repository root, copy the template tree onto it (the source is
+   the template directory in a checkout of `hawk-pipeline-actions`), then
+   review the diff before committing:
+
+   ```bash
+   cp -r <actions-checkout>/.ixdlab-project-pipeline-template/. .
+   ```
+
+   The template's own `README.md` (this file) is its documentation, not a
+   project file — restore your project's README after the copy, or skip that
+   one file. Drop the workflows you do not use yet; you can adopt the release
+   flows one at a time.
+2. Create `.github/pipeline/config/maintained-versions.json` from
+   `.github/pipeline/config/maintained-versions.example.json` and declare your
+   support set.
+3. Replace every `<placeholder>` listed below.
+4. Fill the per-project modification points marked with comments in the
    skeletons (the test-suite command, the PR-gate filters, the docs build).
+5. Create the changelog fragment directories once the changelog seed files
+   (`_changelog/next.md`, `_changelog/next-upgrade.md`) exist: run
+   `bin/changelog add "first-entry"` and fill the fragment — or delete the
+   file, the directory and its `.gitignore` stay — or create `_changelog/next/`
+   and `_changelog/next-upgrade/` by hand, each with the `.gitignore` pattern
+   from "Fragment mode" in the actions README. Creating `next/` switches the
+   repository to fragment mode.
 6. The skeletons already pin the shared actions to `@v2` — keep that pin.
    `v1` of the actions stays frozen and working for unmigrated projects.
 7. Set branch protection: pull requests only, with the `PR Gate / PR Gate`
@@ -87,6 +104,21 @@ The release ritual runs in order: Release 1 cuts the branch, Release 2 merges
 and tags it, the tag push fires Release 3. Old-line patches run through
 `hotfix/x.y.z` branches; the tags live on their `support/x.y` line branch,
 never on `main`.
+
+## `bin/changelog`
+
+The authoring helper, copied with the tree into your repository's `bin/`. It
+copies the changelog skeleton minus its H1 into a new fragment and stages it:
+
+```bash
+bin/changelog add "fix-slider"               # → _changelog/next/…-fix-slider.md
+bin/changelog add "migrate-paths" --upgrade  # → _changelog/next-upgrade/…
+```
+
+Run `bin/changelog` without arguments for the full help. It needs bash, git,
+and coreutils only — no Docker, no language runtime. The fragment directories
+and the release-time assembly are described under "Fragment mode" in the
+actions README.
 
 ## Secrets
 
