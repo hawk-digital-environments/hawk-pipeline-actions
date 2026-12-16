@@ -18,8 +18,11 @@ inputs:
     default: ''
   changelog-dir:
     description: >
-      Path to the changelog directory. Only checked for hotfix/* branches: the release refuses
-      to run when the hotfix branch carries no "<version>.md" entry there. A safe relative path:
+      Path to the changelog directory. Hotfix/* branches compile "<changelog-dir>/next/"
+      fragments into "<version>.md" there (a hand-authored "<version>.md" alone still passes —
+      the interim rule; fragments plus a hand-authored file refuse). Release/* branches refuse
+      to merge when "<changelog-dir>/next/" still holds fragments or when
+      "<version>-upgrade.md" still carries the Overview TODO marker. A safe relative path:
       letters, digits, ".", "_", "-", "/".
     required: false
     default: '_changelog'
@@ -46,17 +49,22 @@ inputs:
   bookkeeping-sync:
     description: >
       How to move the release's bookkeeping back to "development". One of:
+        "merge"       — merges the released branch into the development branch. Default for
+                        release/* branches when the repository is in fragment mode (a
+                        "<changelog-dir>/next" directory on the development branch): the
+                        prepare commit deletes the fragments and adds the compiled file, so
+                        the merge cannot conflict on a shared next.md, and an open branch's
+                        own fragment is a pure addition that applies cleanly.
         "cherry-pick" — cherry-picks the prepare commit ("chore: Prepare release v<version>")
-                        onto the development branch. Default for release/* branches. This is the
-                        interim form until changelog fragments land: it conflicts on next.md by
-                        construction when development accumulated entries. Best effort — a
-                        conflict logs an error for the manual completion but does not fail the
-                        release.
-        "merge"       — merges the released branch into the development branch. The form once
-                        changelog fragments land.
+                        onto the development branch. Default for release/* branches in
+                        single-file mode: the accepted interim, which conflicts on next.md
+                        by construction when development accumulated entries. Best effort —
+                        a conflict logs an error for the manual completion but does not fail
+                        the release.
         "none"        — no sync. Default for hotfix/* branches: the fix was born on a newer
                         line and its forward port is a separate step, not this action's job.
-      When omitted, the form is derived from the branch being released.
+      When omitted, the form is derived per call, after the fetch, from the branch being
+      released and the repository's changelog mode on the development branch.
     required: false
     default: ''
 

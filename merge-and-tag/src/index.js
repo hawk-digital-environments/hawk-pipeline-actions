@@ -1,8 +1,12 @@
+const fs = require('fs');
+const path = require('path');
 const { execSync } = require('child_process');
 const core = require('@actions/core');
+const changelogFragments = require('../../lib/changelog-fragments');
 
 const SYNC_FORMS = ['merge', 'cherry-pick', 'none'];
 const PREPARE_COMMIT_PREFIX = 'chore: Prepare release v';
+const HOTFIX_CHANGELOG_COMMIT_PREFIX = 'chore: Changelog v';
 const STRICT_VERSION = /^\d+\.\d+\.\d+$/;
 // A leading "-" would be parsed as a git option, not a name.
 const SAFE_NAME = /^(?!-)[A-Za-z0-9._/-]+$/;
@@ -15,7 +19,7 @@ function run() {
     const maintainedVersions = core.getInput('maintained-versions') || '.github/pipeline/config/maintained-versions.json';
     const versionJson = core.getInput('version-json');
     const developmentBranch = core.getInput('development-branch') || 'development';
-    const syncForm = core.getInput('bookkeeping-sync') || deriveSyncForm(releaseBranch);
+    const syncFormInput = core.getInput('bookkeeping-sync');
 
     // Every input lands in an execSync shell string — validate before any git runs.
     if (!STRICT_VERSION.test(version)) {
@@ -57,9 +61,9 @@ function run() {
         return;
     }
 
-    if (!SYNC_FORMS.includes(syncForm)) {
+    if (syncFormInput && !SYNC_FORMS.includes(syncFormInput)) {
         core.setFailed(
-            `Invalid bookkeeping-sync "${syncForm}". ` +
+            `Invalid bookkeeping-sync "${syncFormInput}". ` +
             `Valid options are: ${SYNC_FORMS.map(f => `"${f}"`).join(', ')}.`
         );
         return;
@@ -71,6 +75,9 @@ function run() {
     execSync('git config --local user.email "action@github.com"', execOpts);
     execSync('git config --local user.name "GitHub Action"', execOpts);
     execSync('git fetch origin', execOpts);
+
+    // The derived default inspects origin/<development-branch>, so it needs the fetch.
+    const syncForm = syncFormInput || deriveSyncForm(releaseBranch, { developmentBranch, changelogDir, workspace });
 
     // ── 1. Derive the merge target when not given ───────────────────────────
     let target = targetInput;
@@ -98,29 +105,50 @@ function run() {
     }
     core.info(`Tag ${version} does not exist yet — proceeding.`);
 
-    // ── 3. Hotfix changelog guard ───────────────────────────────────────────
+    // ── 3. Changelog assembly and pre-merge changelog validation ─────────────
+    // The merge below merges this ref: the local branch after a hotfix compile,
+    // the remote branch otherwise (plan: changelog-fragments, 04-02 rule 3).
+    let mergeRef = `origin/${releaseBranch}`;
+
     if (releaseBranch.startsWith('hotfix/')) {
-        try {
-            execSync(
-                `git cat-file -e "origin/${releaseBranch}:${changelogDir}/${version}.md"`,
-                { cwd: workspace, stdio: 'pipe' }
-            );
+        const nextMdNames = remoteMdNames(releaseBranch, `${changelogDir}/next`, workspace);
+        const upgradeMdNames = remoteMdNames(releaseBranch, `${changelogDir}/next-upgrade`, workspace);
+        const fragmentCount = nextMdNames.length + upgradeMdNames.length;
+        const hasVersionMd = remoteFileExists(releaseBranch, `${changelogDir}/${version}.md`, workspace);
+
+        if (fragmentCount > 0) {
+            if (hasVersionMd) {
+                core.setFailed(
+                    `${releaseBranch} carries changelog fragments and a hand-authored ${changelogDir}/${version}.md. ` +
+                    'The compile must not overwrite a hand-authored entry — remove the fragments or the file on the branch and re-run. ' +
+                    'Nothing has been merged or pushed.'
+                );
+                return;
+            }
+            if (!compileHotfixChangelog(version, releaseBranch, changelogDir, workspace, upgradeMdNames.length)) return;
+            mergeRef = releaseBranch;
+        } else if (hasVersionMd) {
             core.info(`Changelog entry ${changelogDir}/${version}.md found on ${releaseBranch}.`);
-        } catch (error) {
+        } else {
             core.setFailed(
+                `No changelog fragments in ${changelogDir}/next/ or ${changelogDir}/next-upgrade/ and ` +
                 `${changelogDir}/${version}.md does not exist on ${releaseBranch}. ` +
-                'A hotfix carries its changelog entry directly on the branch — add it to the fix pull request and re-run. ' +
+                `Add a fragment under ${changelogDir}/next/ to the fix pull request ` +
+                '(or author the entry directly — the interim rule) and re-run. ' +
                 'Nothing has been merged or pushed.'
             );
             return;
         }
+    } else if (releaseBranch.startsWith('release/')) {
+        if (!assertNoStrayFragments(releaseBranch, changelogDir, workspace)) return;
+        if (!assertNoOverviewMarker(releaseBranch, changelogDir, version, workspace)) return;
     }
 
     // ── 4. Merge released branch → target ───────────────────────────────────
     core.info(`Merging ${releaseBranch} into ${target}...`);
     try {
         execSync(`git checkout -B ${target} origin/${target}`, execOpts);
-        execSync(`git merge --no-ff origin/${releaseBranch} -m "Release ${version}"`, execOpts);
+        execSync(`git merge --no-ff ${mergeRef} -m "Release ${version}"`, execOpts);
     } catch (error) {
         try {
             execSync('git merge --abort', execOpts);
@@ -153,7 +181,7 @@ function run() {
     if (syncForm === 'none') {
         core.info(`bookkeeping-sync is "none" — no sync to ${developmentBranch}.`);
     } else {
-        syncBookkeeping(syncForm, version, releaseBranch, developmentBranch, workspace);
+        syncBookkeeping(syncForm, version, releaseBranch, mergeRef, developmentBranch, workspace);
     }
 
     // ── 8. Delete the released branch ────────────────────────────────────────
@@ -163,12 +191,25 @@ function run() {
 }
 
 /**
- * Interim default until the changelog fragments initiative lands:
- * releases cherry-pick their prepare commit onto development; hotfixes
- * skip the sync because their forward port is a separate step.
+ * Derived bookkeeping-sync default, computed per call after "git fetch origin".
+ * release/*: "merge" when the repository is in fragment mode — a
+ * "<changelog-dir>/next" directory exists on origin/<development-branch> — because the
+ * prepare commit deletes the fragments and adds the compiled file, so the back-merge
+ * cannot conflict on a shared file; "cherry-pick" otherwise, the accepted interim of
+ * single-file repositories whose next.md conflict is theirs. hotfix/*: "none" — the
+ * fix was born on a newer line and its forward port is a separate step.
  */
-function deriveSyncForm(releaseBranch) {
-    return releaseBranch.startsWith('release/') ? 'cherry-pick' : 'none';
+function deriveSyncForm(releaseBranch, opts) {
+    if (!releaseBranch.startsWith('release/')) return 'none';
+    try {
+        execSync(
+            `git cat-file -e "origin/${opts.developmentBranch}:${opts.changelogDir}/next"`,
+            { cwd: opts.workspace, stdio: 'pipe' }
+        );
+        return 'merge';
+    } catch (error) {
+        return 'cherry-pick';
+    }
 }
 
 /**
@@ -317,14 +358,14 @@ function remoteTagStatus(version, workspace) {
  * automated conflicting sync on an ephemeral runner cannot hand its tree
  * to a human; the fallback is a manual sync by the maintainer.
  */
-function syncBookkeeping(syncForm, version, releaseBranch, developmentBranch, workspace) {
+function syncBookkeeping(syncForm, version, releaseBranch, mergeRef, developmentBranch, workspace) {
     const execOpts = { cwd: workspace, stdio: 'inherit' };
 
     if (syncForm === 'merge') {
         core.info(`Merging ${releaseBranch} into ${developmentBranch}...`);
         try {
             execSync(`git checkout -B ${developmentBranch} origin/${developmentBranch}`, execOpts);
-            execSync(`git merge --no-ff origin/${releaseBranch} -m "chore: Back-merge release ${version} into ${developmentBranch}"`, execOpts);
+            execSync(`git merge --no-ff ${mergeRef} -m "chore: Back-merge release ${version} into ${developmentBranch}"`, execOpts);
             execSync(`git push origin ${developmentBranch}`, execOpts);
             core.info(`Pushed back-merge to ${developmentBranch}.`);
         } catch (error) {
@@ -347,7 +388,7 @@ function syncBookkeeping(syncForm, version, releaseBranch, developmentBranch, wo
     let prepareSha = '';
     try {
         prepareSha = execSync(
-            `git log origin/${releaseBranch} --fixed-strings --grep "${PREPARE_COMMIT_PREFIX}${version}" --format=%H -1`,
+            `git log ${mergeRef} --fixed-strings --grep "${PREPARE_COMMIT_PREFIX}${version}" --format=%H -1`,
             { cwd: workspace, stdio: 'pipe' }
         ).toString().trim();
     } catch (error) {
@@ -377,10 +418,257 @@ function syncBookkeeping(syncForm, version, releaseBranch, developmentBranch, wo
         core.error(
             `Failed to cherry-pick the prepare commit onto ${developmentBranch}.\n` +
             `Tag ${version} has already been pushed — the release pipeline is running.\n` +
-            `The interim sync conflicts on next.md by construction when ${developmentBranch} accumulated entries. ` +
+            'Fragment-mode repositories sync by merge instead (bookkeeping-sync: "merge"); ' +
+            `the interim cherry-pick conflicts on next.md by construction when ${developmentBranch} accumulated entries. ` +
             `Please complete the sync manually: cherry-pick ${prepareSha} onto ${developmentBranch}, resolve the conflict, and push.`
         );
     }
+}
+
+// ── Changelog assembly and pre-merge validation ─────────────────────────────
+
+/**
+ * `*.md` names of the DIRECT children of one directory on the remote branch. A
+ * directory holding only its ".gitignore" returns [], and a nested "next/sub/x.md"
+ * is not counted either — the compile's fs.readdirSync is non-recursive, so the
+ * remote presence check must see exactly what the local compile would see
+ * (plan: changelog-fragments, 04-02 rule 1). An absent directory returns [].
+ */
+function remoteMdNames(releaseBranch, dir, workspace) {
+    try {
+        return execSync(
+            `git ls-tree --name-only "origin/${releaseBranch}" -- "${dir}/"`,
+            { cwd: workspace, stdio: 'pipe' }
+        ).toString().split('\n').filter(name => name.endsWith('.md'));
+    } catch (error) {
+        return [];
+    }
+}
+
+function remoteFileExists(releaseBranch, filePath, workspace) {
+    try {
+        execSync(
+            `git cat-file -e "origin/${releaseBranch}:${filePath}"`,
+            { cwd: workspace, stdio: 'pipe' }
+        );
+        return true;
+    } catch (error) {
+        return false;
+    }
+}
+
+/**
+ * Release-mode refusal: fragments added after Release 1 was compiled can no longer be
+ * consumed, so they must not ride the merge into the target branches. A directory with
+ * only its ".gitignore" does not refuse.
+ */
+function assertNoStrayFragments(releaseBranch, changelogDir, workspace) {
+    const strays = remoteMdNames(releaseBranch, `${changelogDir}/next`, workspace);
+    if (strays.length === 0) return true;
+
+    core.setFailed(
+        `${changelogDir}/next/ still holds fragment(s) on ${releaseBranch}: ${strays.join(', ')}. ` +
+        'A fragment added after the release was compiled can no longer be consumed — ' +
+        'move its content into the compiled changelog entry on the branch and delete the fragment. ' +
+        'Nothing has been merged or pushed.'
+    );
+    return false;
+}
+
+/**
+ * Release-mode refusal: the release manager must replace or remove the Overview TODO
+ * marker on the release branch during the review window (plan: changelog-fragments,
+ * 04-02 "The Overview marker"). An absent "<version>-upgrade.md" passes.
+ */
+function assertNoOverviewMarker(releaseBranch, changelogDir, version, workspace) {
+    let upgradeMd;
+    try {
+        upgradeMd = execSync(
+            `git show "origin/${releaseBranch}:${changelogDir}/${version}-upgrade.md"`,
+            { cwd: workspace, stdio: 'pipe' }
+        ).toString();
+    } catch (error) {
+        return true;
+    }
+
+    if (upgradeMd.includes(changelogFragments.OVERVIEW_MARKER)) {
+        core.setFailed(
+            `${changelogDir}/${version}-upgrade.md on ${releaseBranch} still carries the Overview TODO marker. ` +
+            'Replace or remove the marker on the release branch, then re-run. ' +
+            'Nothing has been merged or pushed.'
+        );
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Reads and validates one fragment directory of the local checkout: enumerates the
+ * `*.md` fragments (a malformed filename fails), then parses each fragment against
+ * the skeleton, reporting all validation failures together. An absent or empty
+ * directory yields no fragments — the no-content check downstream decides whether
+ * that is fatal. Returns null (after setFailed) on validation failure.
+ */
+function collectHotfixFragments(dir, label, skeleton) {
+    let entries;
+    try {
+        entries = fs.readdirSync(dir);
+    } catch (error) {
+        return { names: [], parsed: [] };
+    }
+
+    const selection = changelogFragments.selectFragmentNames(entries);
+    if (selection.errors.length > 0) {
+        core.setFailed(
+            `Invalid changelog fragment filename(s) in "${label}": ` +
+            selection.errors.map(error => `"${error.name}" ${error.reason}`).join('; ') + '. ' +
+            'Nothing has been merged or pushed.'
+        );
+        return null;
+    }
+
+    const parsed = [];
+    const failures = [];
+    for (const name of selection.names) {
+        try {
+            parsed.push(changelogFragments.parseFragment(fs.readFileSync(path.join(dir, name), 'utf8'), name, skeleton));
+        } catch (error) {
+            failures.push(`- ${error.message}`);
+        }
+    }
+
+    if (failures.length > 0) {
+        core.setFailed(`Changelog fragment validation failed:\n${failures.join('\n')}\nNothing has been merged or pushed.`);
+        return null;
+    }
+
+    return { names: selection.names, parsed };
+}
+
+/**
+ * Hotfix assembly (plan: changelog-fragments, 04-02 rules 2-6): compiles the branch's
+ * fragments into "<version>.md" / "<version>-upgrade.md" on a LOCAL checkout of the
+ * branch and commits them there ("chore: Changelog v<version>"). The merge then
+ * merges that local ref, so the compile commit rides the merge while nothing is
+ * pushed early. The "next.md" skeleton must exist on origin/<branch>; the
+ * "next-upgrade.md" skeleton only while next-upgrade/ carries fragments
+ * (upgradeFragmentCount comes from the same remote listing that triggered the
+ * compile). The marker is never emitted in hotfix mode — a guide without
+ * "## Overview" prose fails the compile instead. Returns false (after setFailed)
+ * when the compile fails; nothing has been merged or pushed at that point.
+ */
+function compileHotfixChangelog(version, releaseBranch, changelogDir, workspace, upgradeFragmentCount) {
+    const execOpts = { cwd: workspace, stdio: 'inherit' };
+
+    let nextSkeleton;
+    try {
+        nextSkeleton = execSync(
+            `git show "origin/${releaseBranch}:${changelogDir}/next.md"`,
+            { cwd: workspace, stdio: 'pipe' }
+        ).toString();
+    } catch (error) {
+        core.setFailed(
+            `The skeleton "${changelogDir}/next.md" must exist on origin/${releaseBranch} for the hotfix compile — ` +
+            'it ships with the repository\'s fragment adoption. ' +
+            'Nothing has been merged or pushed.'
+        );
+        return false;
+    }
+
+    let upgradeSkeleton = null;
+    if (upgradeFragmentCount > 0) {
+        try {
+            upgradeSkeleton = execSync(
+                `git show "origin/${releaseBranch}:${changelogDir}/next-upgrade.md"`,
+                { cwd: workspace, stdio: 'pipe' }
+            ).toString();
+        } catch (error) {
+            core.setFailed(
+                `The skeleton "${changelogDir}/next-upgrade.md" must exist on origin/${releaseBranch} ` +
+                `while ${changelogDir}/next-upgrade/ carries fragments — it ships with the repository's fragment adoption. ` +
+                'Nothing has been merged or pushed.'
+            );
+            return false;
+        }
+    }
+
+    core.info(`Compiling the changelog from fragments on ${releaseBranch}...`);
+    try {
+        execSync(`git checkout -B ${releaseBranch} origin/${releaseBranch}`, execOpts);
+    } catch (error) {
+        core.setFailed(
+            `Failed to check out ${releaseBranch} for the compile: ${error.message}. ` +
+            'Nothing has been merged or pushed.'
+        );
+        return false;
+    }
+
+    const changelogDirPath = path.join(workspace, changelogDir);
+    const skeleton = changelogFragments.parseSkeleton(nextSkeleton);
+    const next = collectHotfixFragments(path.join(changelogDirPath, 'next'), `${changelogDir}/next/`, skeleton);
+    if (next === null) return false;
+    const upgrade = upgradeFragmentCount > 0
+        ? collectHotfixFragments(
+            path.join(changelogDirPath, 'next-upgrade'),
+            `${changelogDir}/next-upgrade/`,
+            changelogFragments.parseSkeleton(upgradeSkeleton)
+        )
+        : { names: [], parsed: [] };
+    if (upgrade === null) return false;
+
+    const processed = changelogFragments.processMarkdownContent(changelogFragments.assembleDocument(nextSkeleton, next.parsed), { version });
+    if (!processed) {
+        core.setFailed(
+            'The changelog fragments contain no content beyond the skeleton hints. ' +
+            `Add your changes under the relevant section headings in ${changelogDir}/next/ on ${releaseBranch}. ` +
+            'Nothing has been merged or pushed.'
+        );
+        return false;
+    }
+
+    let upgradeNames = [];
+    if (upgrade.names.length > 0) {
+        const upgradeProcessed = changelogFragments.processMarkdownContent(changelogFragments.assembleDocument(upgradeSkeleton, upgrade.parsed), { version });
+        if (upgradeProcessed) {
+            if (!changelogFragments.hasOverviewSection(upgradeProcessed)) {
+                core.setFailed(
+                    `The upgrade fragments produced a ${version}-upgrade.md guide but none of them contributed "## Overview" prose. ` +
+                    'A hotfix has no review window for the TODO marker, so the compile fails: ' +
+                    'add the prose to the upgrade fragment, or remove the upgrade fragment. ' +
+                    'Nothing has been merged or pushed.'
+                );
+                return false;
+            }
+            fs.writeFileSync(path.join(changelogDirPath, `${version}-upgrade.md`), `${upgradeProcessed}\n`);
+            core.info(`Created ${version}-upgrade.md from ${upgrade.names.length} upgrade fragment(s).`);
+        } else {
+            core.info('The upgrade fragments contain only skeleton hints — no upgrade guide will be included.');
+        }
+        upgradeNames = upgrade.names;
+    } else {
+        core.info(`No upgrade fragments in "${changelogDir}/next-upgrade/" — no upgrade guide will be included.`);
+    }
+
+    fs.writeFileSync(path.join(changelogDirPath, `${version}.md`), `${processed}\n`);
+    core.info(`Created ${version}.md from ${next.names.length} changelog fragment(s).`);
+
+    const consumed = [
+        ...next.names.map(name => `"${changelogDir}/next/${name}"`),
+        ...upgradeNames.map(name => `"${changelogDir}/next-upgrade/${name}"`)
+    ];
+    try {
+        if (consumed.length > 0) execSync(`git rm -q -- ${consumed.join(' ')}`, execOpts);
+        execSync(`git add "${changelogDir}"`, execOpts);
+        execSync(`git commit -m "${HOTFIX_CHANGELOG_COMMIT_PREFIX}${version}"`, execOpts);
+    } catch (error) {
+        core.setFailed(
+            `Failed to commit the compiled changelog on ${releaseBranch}: ${error.message}. ` +
+            'Nothing has been merged or pushed.'
+        );
+        return false;
+    }
+    core.info(`Committed the compiled changelog on ${releaseBranch} ("${HOTFIX_CHANGELOG_COMMIT_PREFIX}${version}").`);
+    return true;
 }
 
 run();
