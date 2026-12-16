@@ -11,7 +11,10 @@ inputs:
   mode:
     description: >
       What to create. "release" (default): cuts release/<version> from the source ref and
-      assembles the changelog from next.md. "hotfix": cuts hotfix/<version> from the line's
+      assembles the changelog. When <changelog-dir>/next/ exists (fragment mode), it assembles
+      from the fragment files in next/ and next-upgrade/ and deletes the consumed fragments;
+      otherwise it compiles next.md and resets it to the template. "hotfix": cuts
+      hotfix/<version> from the line's
       newest tag, enforces the patch version guard (the requested patch must be the line's
       newest patch plus one), and creates support/<major.minor> lazily if it does not exist
       yet; no changelog assembly happens — the fix pull request authors
@@ -48,15 +51,20 @@ inputs:
     default: ''
   next-template:
     description: >
-      Path to a custom Markdown template file (relative to the repository root) that replaces
-      next.md after each release. If omitted, the built-in default template is used.
+      Path to a custom Markdown template file (relative to the repository root). Single-file
+      mode: replaces next.md after each release. Fragment mode (<changelog-dir>/next/ exists):
+      the skeleton the fragments validate and assemble against — point it at the repository's
+      own _changelog/next.md. If omitted, the built-in default template is used.
       Only used in release mode.
     required: false
     default: ''
   next-upgrade-template:
     description: >
-      Path to a custom Markdown template file (relative to the repository root) that replaces
-      next-upgrade.md after each release. If omitted, the built-in default template is used.
+      Path to a custom Markdown template file (relative to the repository root). Single-file
+      mode: replaces next-upgrade.md after each release. Fragment mode
+      (<changelog-dir>/next/ exists): the skeleton the upgrade fragments validate and
+      assemble against — point it at the repository's own _changelog/next-upgrade.md.
+      If omitted, the built-in default template is used.
       Only used in release mode.
     required: false
     default: ''

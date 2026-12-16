@@ -7,8 +7,6 @@
 
 ## Steps
 
-### 1. Example step
-
 [//]: # (Describe what the user needs to do.)
 
 ## Notes
