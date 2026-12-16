@@ -330,6 +330,104 @@ function rewriteFragmentLinks(body) {
 }
 
 /**
+ * Processes a markdown changelog file in two stages:
+ *
+ * Stage 1 — Strip template placeholder comments:
+ *   marked tokenizes [//]: # (text) as { type: "def", tag: "//", href: "#", title: "text" }.
+ *   We filter those tokens out before doing anything else.
+ *
+ * Stage 2 — Remove empty sections (iterates until stable):
+ *   A heading is removed if its direct token body contains no meaningful content
+ *   AND the next heading is at the same depth or shallower (not a child).
+ *   Repeats so that cascading empty parents are also cleaned up.
+ *
+ * Stage 3 — Reconstruct markdown from the remaining tokens, preserving original formatting and replace markers.
+ *
+ * Markdown is reconstructed from token.raw, preserving the original formatting exactly.
+ * Returns the processed body without h1, or null if nothing real remained.
+ */
+function processMarkdownContent(rawContent, args) {
+    // Stage 1: tokenize and strip template comments
+    const allTokens = marked.lexer(rawContent);
+    const tokens = allTokens.filter(
+        token => !(token.type === 'def' && token.tag === '//')
+    );
+
+    // Group tokens into sections: { heading: token|null, tokens: token[] }
+    // Each heading starts a new section; everything until the next heading is its body.
+    let sections = [];
+    let currentHeading = null;
+    let currentTokens = [];
+
+    for (const token of tokens) {
+        if (token.type === 'heading') {
+            sections.push({ heading: currentHeading, tokens: currentTokens });
+            currentHeading = token;
+            currentTokens = [];
+        } else {
+            currentTokens.push(token);
+        }
+    }
+    sections.push({ heading: currentHeading, tokens: currentTokens });
+
+    // A section body has meaningful content if it contains anything other than whitespace
+    const hasContent = (sectionTokens) => sectionTokens.some(t => t.type !== 'space');
+
+    // Stage 2: iteratively drop empty sections until the list stabilises
+    let changed = true;
+    while (changed) {
+        changed = false;
+        const kept = [];
+
+        for (let i = 0; i < sections.length; i++) {
+            const section = sections[i];
+            const next = sections[i + 1];
+
+            // Pre-document content (before the first heading): keep if non-empty
+            if (section.heading === null) {
+                if (hasContent(section.tokens)) kept.push(section);
+                else changed = true;
+                continue;
+            }
+
+            // Direct content present: always keep
+            if (hasContent(section.tokens)) {
+                kept.push(section);
+                continue;
+            }
+
+            // Empty body: keep only if the next heading is a child (deeper level),
+            // meaning this heading is a container whose children justify its presence
+            const nextDepth = next?.heading?.depth ?? null;
+            if (nextDepth !== null && nextDepth > section.heading.depth) {
+                kept.push(section); // parent container — re-evaluated next iteration
+            } else {
+                changed = true;
+            }
+        }
+
+        sections = kept;
+    }
+
+    if (sections.length === 0) return null;
+
+    // Reconstruct markdown from token.raw — preserves original formatting exactly
+    return sections
+        .map(section => {
+            const parts = [];
+            if (section.heading) {
+                parts.push(section.heading.raw.trimEnd());
+            }
+            const body = section.tokens.map(t => t.raw).join('').trim();
+            if (body) parts.push(body);
+            return parts.join('\n\n');
+        })
+        .join('\n\n')
+        .trim()
+        .replace(/%%VERSION%%/g, args.version || 'unknown-version');
+}
+
+/**
  * True when the document carries an `## Overview` section: a depth-2 heading whose
  * anchor is "overview", checked at the token level.
  *
@@ -379,6 +477,7 @@ module.exports = {
     parseFragment,
     assembleDocument,
     rewriteFragmentLinks,
+    processMarkdownContent,
     hasOverviewSection,
     insertOverviewMarker
 };
@@ -30789,7 +30888,6 @@ const path = __nccwpck_require__(6928);
 const { execSync } = __nccwpck_require__(5317);
 const core = __nccwpck_require__(7484);
 const semver = __nccwpck_require__(2088);
-const marked = __nccwpck_require__(8022);
 const changelogFragments = __nccwpck_require__(7298);
 
 const DEFAULT_NEXT_TEMPLATE = fs.readFileSync(__nccwpck_require__.ab + "next-template.md", 'utf8');
@@ -30798,104 +30896,6 @@ const DEFAULT_NEXT_UPGRADE_TEMPLATE = fs.readFileSync(__nccwpck_require__.ab + "
 const MODES = ['release', 'hotfix', 'support'];
 const LINE_PATTERN = /^(\d+)\.(\d+)$/;
 const SOURCE_REF_PATTERN = /^[\w.\-/]+$/;
-
-/**
- * Processes a markdown changelog file in two stages:
- *
- * Stage 1 — Strip template placeholder comments:
- *   marked tokenizes [//]: # (text) as { type: "def", tag: "//", href: "#", title: "text" }.
- *   We filter those tokens out before doing anything else.
- *
- * Stage 2 — Remove empty sections (iterates until stable):
- *   A heading is removed if its direct token body contains no meaningful content
- *   AND the next heading is at the same depth or shallower (not a child).
- *   Repeats so that cascading empty parents are also cleaned up.
- *
- * Stage 3 — Reconstruct markdown from the remaining tokens, preserving original formatting and replace markers.
- *
- * Markdown is reconstructed from token.raw, preserving the original formatting exactly.
- * Returns the processed body without h1, or null if nothing real remained.
- */
-function processMarkdownContent(rawContent, args) {
-    // Stage 1: tokenize and strip template comments
-    const allTokens = marked.lexer(rawContent);
-    const tokens = allTokens.filter(
-        token => !(token.type === 'def' && token.tag === '//')
-    );
-
-    // Group tokens into sections: { heading: token|null, tokens: token[] }
-    // Each heading starts a new section; everything until the next heading is its body.
-    let sections = [];
-    let currentHeading = null;
-    let currentTokens = [];
-
-    for (const token of tokens) {
-        if (token.type === 'heading') {
-            sections.push({ heading: currentHeading, tokens: currentTokens });
-            currentHeading = token;
-            currentTokens = [];
-        } else {
-            currentTokens.push(token);
-        }
-    }
-    sections.push({ heading: currentHeading, tokens: currentTokens });
-
-    // A section body has meaningful content if it contains anything other than whitespace
-    const hasContent = (sectionTokens) => sectionTokens.some(t => t.type !== 'space');
-
-    // Stage 2: iteratively drop empty sections until the list stabilises
-    let changed = true;
-    while (changed) {
-        changed = false;
-        const kept = [];
-
-        for (let i = 0; i < sections.length; i++) {
-            const section = sections[i];
-            const next = sections[i + 1];
-
-            // Pre-document content (before the first heading): keep if non-empty
-            if (section.heading === null) {
-                if (hasContent(section.tokens)) kept.push(section);
-                else changed = true;
-                continue;
-            }
-
-            // Direct content present: always keep
-            if (hasContent(section.tokens)) {
-                kept.push(section);
-                continue;
-            }
-
-            // Empty body: keep only if the next heading is a child (deeper level),
-            // meaning this heading is a container whose children justify its presence
-            const nextDepth = next?.heading?.depth ?? null;
-            if (nextDepth !== null && nextDepth > section.heading.depth) {
-                kept.push(section); // parent container — re-evaluated next iteration
-            } else {
-                changed = true;
-            }
-        }
-
-        sections = kept;
-    }
-
-    if (sections.length === 0) return null;
-
-    // Reconstruct markdown from token.raw — preserves original formatting exactly
-    return sections
-        .map(section => {
-            const parts = [];
-            if (section.heading) {
-                parts.push(section.heading.raw.trimEnd());
-            }
-            const body = section.tokens.map(t => t.raw).join('').trim();
-            if (body) parts.push(body);
-            return parts.join('\n\n');
-        })
-        .join('\n\n')
-        .trim()
-        .replace(/%%VERSION%%/g, args.version || 'unknown-version');
-}
 
 /**
  * Resolves a template string from an optional file path (relative to the workspace root)
@@ -31219,7 +31219,7 @@ function processNextMd(changelogDirPath, version, nextTemplate) {
         process.exit(1);
     }
 
-    const processed = processMarkdownContent(fs.readFileSync(nextMdPath, 'utf8'), {version});
+    const processed = changelogFragments.processMarkdownContent(fs.readFileSync(nextMdPath, 'utf8'), {version});
 
     if (!processed) {
         core.setFailed(
@@ -31247,7 +31247,7 @@ function processNextUpgradeMd(changelogDirPath, version, nextUpgradeTemplate) {
         return;
     }
 
-    const processed = processMarkdownContent(fs.readFileSync(nextUpgradeMdPath, 'utf8'), {version});
+    const processed = changelogFragments.processMarkdownContent(fs.readFileSync(nextUpgradeMdPath, 'utf8'), {version});
 
     if (!processed) {
         core.info('next-upgrade.md contains only template placeholders — no upgrade guide will be included.');
@@ -31284,7 +31284,7 @@ function compileReleaseChangelogFromFragments(changelogDirPath, changelogDir, ve
         ? collectFragments(upgradeDir, `${changelogDir}/next-upgrade/`, changelogFragments.parseSkeleton(nextUpgradeTemplate), true)
         : {names: [], parsed: []};
 
-    const processed = processMarkdownContent(changelogFragments.assembleDocument(nextTemplate, next.parsed), {version});
+    const processed = changelogFragments.processMarkdownContent(changelogFragments.assembleDocument(nextTemplate, next.parsed), {version});
     if (!processed) {
         core.setFailed(
             'The changelog fragments contain no content beyond the skeleton hints. ' +
@@ -31297,7 +31297,7 @@ function compileReleaseChangelogFromFragments(changelogDirPath, changelogDir, ve
     core.info(`Created ${version}.md from ${next.names.length} changelog fragment(s).`);
 
     if (upgrade.names.length > 0) {
-        const upgradeProcessed = processMarkdownContent(changelogFragments.assembleDocument(nextUpgradeTemplate, upgrade.parsed), {version});
+        const upgradeProcessed = changelogFragments.processMarkdownContent(changelogFragments.assembleDocument(nextUpgradeTemplate, upgrade.parsed), {version});
         if (upgradeProcessed) {
             const output = changelogFragments.insertOverviewMarker(upgradeProcessed);
             fs.writeFileSync(path.join(changelogDirPath, `${version}-upgrade.md`), `${output}\n`);
